@@ -8,6 +8,13 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    
+    <!-- Assembly metadata -->
+    <Version>1.0.0</Version>
+    <AssemblyTitle>TrayTemp</AssemblyTitle>
+    <Product>TrayTemp</Product>
+    <Description>A lightweight Windows system tray application that displays CPU and GPU temperatures in real-time.</Description>
+    <Copyright>Copyright © 2025</Copyright>
   </PropertyGroup>
 
   <ItemGroup>

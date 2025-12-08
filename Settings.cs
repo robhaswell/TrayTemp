@@ -21,8 +21,29 @@ public class Settings
     private static Settings? _instance;
     public static Settings Instance => _instance ??= Load();
 
+    // Valid interval values in minutes
+    private static readonly int[] ValidIntervals = { 1, 2, 5, 10 };
+
     // Public parameterless constructor required for JSON deserialization
     public Settings() { }
+
+    /// <summary>
+    /// Validates and corrects settings values to ensure they are within valid ranges.
+    /// </summary>
+    private void Validate()
+    {
+        // Ensure MaxTempIntervalMinutes is one of the valid values
+        if (!ValidIntervals.Contains(MaxTempIntervalMinutes))
+        {
+            MaxTempIntervalMinutes = 1; // Default to 1 minute
+        }
+
+        // Ensure SelectedGpuIndex is non-negative (upper bound checked at runtime)
+        if (SelectedGpuIndex < 0)
+        {
+            SelectedGpuIndex = 0;
+        }
+    }
 
     public static Settings Load()
     {
@@ -34,6 +55,7 @@ public class Settings
                 var settings = JsonSerializer.Deserialize<Settings>(json);
                 if (settings != null)
                 {
+                    settings.Validate();
                     _instance = settings;
                     return settings;
                 }
@@ -45,6 +67,7 @@ public class Settings
         }
 
         var defaultSettings = new Settings();
+        _instance = defaultSettings;
         defaultSettings.Save();
         defaultSettings.ApplyStartupSetting();
         return defaultSettings;

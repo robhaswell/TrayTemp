@@ -142,6 +142,19 @@ public class TemperatureMonitor : IDisposable
                 }
             }
         }
+        
+        // Final fallback: use first temperature sensor found in any subhardware
+        foreach (var subHardware in hardware.SubHardware)
+        {
+            foreach (var sensor in subHardware.Sensors)
+            {
+                if (sensor.SensorType == SensorType.Temperature)
+                {
+                    _cpuTempSensor = sensor;
+                    return;
+                }
+            }
+        }
     }
 
     public float? GetCpuTemperature()

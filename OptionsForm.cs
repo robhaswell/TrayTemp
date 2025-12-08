@@ -167,6 +167,9 @@ public class OptionsForm : Form
         }
         
         UpdateIntervalEnabled();
+        
+        // Reset flag since we just loaded existing settings, not user changes
+        _hasUnappliedChanges = false;
     }
 
     private void UseMaxTempCheckBox_CheckedChanged(object? sender, EventArgs e)

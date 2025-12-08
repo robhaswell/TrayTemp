@@ -12,7 +12,11 @@ static class Program
         using var mutex = new Mutex(true, "TrayTemp_SingleInstance", out bool createdNew);
         if (!createdNew)
         {
-            // Another instance is already running
+            MessageBox.Show(
+                "TrayTemp is already running.\n\nCheck your system tray for the temperature icons.",
+                "TrayTemp",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
             return;
         }
 
