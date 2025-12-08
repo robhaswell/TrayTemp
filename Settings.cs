@@ -21,7 +21,8 @@ public class Settings
     private static Settings? _instance;
     public static Settings Instance => _instance ??= Load();
 
-    private Settings() { }
+    // Public parameterless constructor required for JSON deserialization
+    public Settings() { }
 
     public static Settings Load()
     {
