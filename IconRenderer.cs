@@ -55,7 +55,8 @@ public static class IconRenderer
         // Clone the icon to detach from the handle
         var clonedIcon = (Icon)icon.Clone();
         
-        // Destroy the original handle
+        // Dispose the original icon wrapper and destroy the native handle
+        icon.Dispose();
         DestroyIcon(hIcon);
         
         return clonedIcon;
@@ -93,10 +94,11 @@ public static class IconRenderer
         // Scale font with icon size
         var scaledFontSize = fontSize * scaleFactor;
         
+        Font? font = null;
         try
         {
             // Always use Tahoma with Regular weight
-            var font = new Font(FontFamily, scaledFontSize, FontStyle.Regular, GraphicsUnit.Point);
+            font = new Font(FontFamily, scaledFontSize, FontStyle.Regular, GraphicsUnit.Point);
             
             // Verify the text fits using TextRenderer measurement
             var textSize = TextRenderer.MeasureText(text, font, new Size(iconSize, iconSize), 
@@ -116,6 +118,9 @@ public static class IconRenderer
         }
         catch
         {
+            // Dispose font if it was created before the exception
+            font?.Dispose();
+            
             // Fallback to system font if Tahoma not available
             return new Font(SystemFonts.DefaultFont.FontFamily, scaledFontSize, FontStyle.Regular, GraphicsUnit.Point);
         }
