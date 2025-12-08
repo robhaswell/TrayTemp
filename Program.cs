@@ -3,14 +3,22 @@ namespace TrayTemp;
 static class Program
 {
     /// <summary>
-    ///  The main entry point for the application.
+    /// The main entry point for the application.
     /// </summary>
     [STAThread]
     static void Main()
     {
-        // To customize application configuration such as set high DPI settings or default font,
-        // see https://aka.ms/applicationconfiguration.
+        // Ensure only one instance runs at a time
+        using var mutex = new Mutex(true, "TrayTemp_SingleInstance", out bool createdNew);
+        if (!createdNew)
+        {
+            // Another instance is already running
+            return;
+        }
+
         ApplicationConfiguration.Initialize();
-        Application.Run(new Form1());
-    }    
+        
+        // Run using ApplicationContext instead of a Form to avoid showing a window
+        Application.Run(new TrayTempContext());
+    }
 }
