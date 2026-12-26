@@ -12,7 +12,7 @@ A lightweight Windows system tray application that displays CPU and GPU temperat
 - **Light/Dark Theme Support** - Icon text color automatically matches your Windows taskbar theme
 - **Multi-GPU Support** - Choose which GPU to monitor from a list of detected GPUs
 - **Max Temperature Tracking** - Optionally display the maximum temperature over a configurable interval (1, 2, 5, or 10 minutes)
-- **Auto-Start** - Option to launch TrayTemp automatically when Windows starts (enabled by default)
+- **Auto-Start** - Option to launch TrayTemp automatically when Windows starts
 
 ## Temperature Sources
 
@@ -24,6 +24,9 @@ A lightweight Windows system tray application that displays CPU and GPU temperat
 - Windows 10 or later
 - .NET 10.0 Runtime
 - Administrator privileges (required for hardware sensor access)
+- [PawnIO](https://pawnio.eu) driver (required for CPU temperature; the installer can install it for you)
+
+PawnIO is shared with other hardware monitoring programs, so uninstalling TrayTemp leaves it installed. You can remove it separately in Windows Settings.
 
 ## Usage
 
@@ -36,7 +39,7 @@ A lightweight Windows system tray application that displays CPU and GPU temperat
 
 ## Options
 
-- **Start TrayTemp when Windows starts** - Enable/disable automatic startup
+- **Start TrayTemp when Windows starts** - Enable/disable automatic startup, using a scheduled task. Only works for administrator accounts
 - **Show maximum temperature over interval** - Display peak temperature instead of current temperature
 - **Interval** - Choose the time window for max temperature tracking (1/2/5/10 minutes)
 - **GPU** - Select which GPU to monitor (for systems with multiple GPUs)
@@ -45,6 +48,13 @@ A lightweight Windows system tray application that displays CPU and GPU temperat
 
 ```bash
 dotnet build
+```
+
+To build the installer, with [Inno Setup 6](https://jrsoftware.org/isinfo.php):
+
+```bash
+dotnet publish -c Release
+iscc installer.iss
 ```
 
 ## Dependencies

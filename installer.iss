@@ -6,8 +6,15 @@
 #define MyAppName "TrayTemp"
 #define MyAppVersion "1.0.0"
 #define MyAppPublisher "TrayTemp"
-#define MyAppURL "https://github.com/yourusername/TrayTemp"
+#define MyAppURL "https://github.com/robhaswell/TrayTemp"
 #define MyAppExeName "TrayTemp.exe"
+
+; Driver that LibreHardwareMonitor uses to read CPU temperatures. To update, change the version
+; and take the new SHA-256 from the release page.
+#define PawnIOVersion "2.2.0"
+#define PawnIOSha256 "1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032"
+#define PawnIOUrl "https://github.com/namazso/PawnIO.Setup/releases/download/" + PawnIOVersion + "/PawnIO_setup.exe"
+
 #define BuildOutput "bin\Release\net10.0-windows\publish"
 
 [Setup]
@@ -35,9 +42,10 @@ SolidCompression=yes
 ; Require Windows 10 or later
 MinVersion=10.0
 
-; Require admin rights (needed for LibreHardwareMonitor hardware access)
+; Require admin rights (needed for LibreHardwareMonitor hardware access). There is no per-user
+; install: the startup task needs admin rights to create, and the exe it runs elevated must not
+; be in a folder that other programs can write to.
 PrivilegesRequired=admin
-PrivilegesRequiredOverridesAllowed=dialog
 
 ; Visual settings
 WizardStyle=modern
@@ -52,36 +60,27 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "startupicon"; Description: "Start {#MyAppName} when Windows starts"; GroupDescription: "Additional options:"
+Name: "pawnio"; Description: "Download and install the PawnIO driver (required for CPU temperature)"; GroupDescription: "Additional options:"; Check: not IsPawnIOInstalled
+
+[InstallDelete]
+; Earlier versions had this here, with the vulnerable WinRing0 driver embedded in it
+Type: files; Name: "{app}\LibreHardwareMonitorLib.dll"
 
 [Files]
-; Main application files
-Source: "{#BuildOutput}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildOutput}\TrayTemp.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildOutput}\TrayTemp.deps.json"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildOutput}\TrayTemp.runtimeconfig.json"; DestDir: "{app}"; Flags: ignoreversion
-
-; Core dependencies
-Source: "{#BuildOutput}\HidSharp.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildOutput}\LibreHardwareMonitorLib.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildOutput}\System.IO.Ports.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildOutput}\System.Management.dll"; DestDir: "{app}"; Flags: ignoreversion
-
-; Windows runtime dependencies (only include Windows-specific runtimes)
+; Everything except debug symbols and the libraries for other operating systems
+Source: "{#BuildOutput}\*"; DestDir: "{app}"; Excludes: "*.pdb,\runtimes"; Flags: ignoreversion recursesubdirs
 Source: "{#BuildOutput}\runtimes\win\*"; DestDir: "{app}\runtimes\win"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#BuildOutput}\runtimes\win-x64\*"; DestDir: "{app}\runtimes\win-x64"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#BuildOutput}\runtimes\win-x86\*"; DestDir: "{app}\runtimes\win-x86"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BuildOutput}\runtimes\win-arm64\*"; DestDir: "{app}\runtimes\win-arm64"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 ; Start Menu shortcut
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "Monitor CPU and GPU temperatures"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 
-; NOTE: Startup is handled by a Scheduled Task, not a Run key or Startup shortcut.
-; TrayTemp's manifest requires administrator (LibreHardwareMonitor needs kernel
-; driver access). Windows silently refuses to auto-run elevated apps from
-; HKCU\...\Run or the Startup folder, so those never work. A logon task with
-; "run with highest privileges" is the only mechanism that starts it without a
-; UAC prompt at every logon.
+; NOTE: Startup is handled by a Scheduled Task, which TrayTemp creates itself. See StartupTask.cs
+; for why a Run key or Startup shortcut does not work.
 
 [Run]
 ; Option to launch after installation. No 'runascurrentuser' here: the exe is
@@ -90,83 +89,152 @@ Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 ; is what actually starts it.
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
-[UninstallRun]
-; Remove the logon task
-Filename: "schtasks"; Parameters: "/Delete /TN ""{#MyAppName}"" /F"; Flags: runhidden; RunOnceId: "DelTrayTempTask"
-; Ensure app is closed before uninstall
-Filename: "taskkill"; Parameters: "/f /im {#MyAppExeName}"; Flags: runhidden; RunOnceId: "KillTrayTemp"
-
 [Code]
-// Check if app is running during install/uninstall
-function InitializeSetup(): Boolean;
+const
+  EVENT_MODIFY_STATE = $0002;
+  // Exit code of --enable-startup, from Program.cs
+  EXIT_WRONG_USER = 2;
+  ERROR_SUCCESS_REBOOT_REQUIRED = 3010;
+
 var
-  ResultCode: Integer;
+  RestartNeeded: Boolean;
+
+function OpenEvent(DesiredAccess: LongWord; InheritHandle: Boolean; Name: String): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SetEvent(Handle: THandle): Boolean;
+  external 'SetEvent@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function IsPawnIOInstalled(): Boolean;
+var
+  Key: String;
 begin
-  Result := True;
-  // Try to kill any running instance silently
-  Exec('taskkill', '/f /im TrayTemp.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Key := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO';
+  Result := RegKeyExists(HKLM32, Key) or (IsWin64 and RegKeyExists(HKLM64, Key));
 end;
 
-function InitializeUninstall(): Boolean;
+procedure RunHidden(const Filename, Params: String);
 var
   ResultCode: Integer;
 begin
-  Result := True;
-  // Kill running instance before uninstall
-  Exec('taskkill', '/f /im TrayTemp.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(Filename, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
-// Register a logon Scheduled Task that runs TrayTemp with highest privileges.
-// This is what makes elevated auto-start work; a Run key or Startup shortcut
-// would be silently blocked by UAC.
-procedure CreateStartupTask();
+// Close TrayTemp, letting it exit cleanly if it can
+procedure CloseApp();
 var
-  ResultCode: Integer;
-  TaskUser, ExePath, Params, PsArgs: String;
+  ExitEvent: THandle;
+  Attempt: Integer;
 begin
-  TaskUser := ExpandConstant('{%USERDOMAIN}') + '\' + ExpandConstant('{%USERNAME}');
-  ExePath := ExpandConstant('{app}\TrayTemp.exe');
-
-  Params := '/Create /TN "TrayTemp"' +
-            ' /TR "\"' + ExePath + '\""' +
-            ' /SC ONLOGON' +
-            ' /RU "' + TaskUser + '"' +
-            ' /RL HIGHEST' +
-            ' /F';
-
-  if not Exec('schtasks.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+  ExitEvent := OpenEvent(EVENT_MODIFY_STATE, False, 'TrayTemp_Exit');
+  if ExitEvent <> 0 then
   begin
-    MsgBox('Could not create the TrayTemp startup task (code ' + IntToStr(ResultCode) + ').' + #13#10 +
-           'You can create it manually in Task Scheduler: trigger "At log on", ' +
-           'action "' + ExePath + '", and tick "Run with highest privileges".',
-           mbError, MB_OK);
+    SetEvent(ExitEvent);
+    CloseHandle(ExitEvent);
+    for Attempt := 1 to 50 do
+    begin
+      if not CheckForMutexes('TrayTemp_SingleInstance') then
+        break;
+      Sleep(100);
+    end;
+    // The process can outlive the mutex for a moment, with its files still locked
+    Sleep(500);
+  end;
+
+  // For earlier versions, which do not have the event, or if it did not respond
+  RunHidden('taskkill.exe', '/f /im TrayTemp.exe');
+end;
+
+// Versions that used WinRing0, a driver with a known vulnerability (CVE-2020-14979), left it
+// loaded unless they exited cleanly
+procedure RemoveLegacyDriver();
+begin
+  RunHidden('sc.exe', 'stop R0TrayTemp');
+  RunHidden('sc.exe', 'delete R0TrayTemp');
+  DeleteFile(ExpandConstant('{app}\TrayTemp.sys'));
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  CloseApp();
+  RemoveLegacyDriver();
+end;
+
+procedure InstallPawnIO();
+var
+  ResultCode: Integer;
+  Problem: String;
+begin
+  Problem := '';
+  try
+    WizardForm.StatusLabel.Caption := 'Downloading and installing the PawnIO driver...';
+    DownloadTemporaryFile('{#PawnIOUrl}', 'PawnIO_setup.exe', '{#PawnIOSha256}', nil);
+    if not Exec(ExpandConstant('{tmp}\PawnIO_setup.exe'), '-install -silent', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      Problem := SysErrorMessage(ResultCode)
+    else if ResultCode = ERROR_SUCCESS_REBOOT_REQUIRED then
+      RestartNeeded := True
+    else if ResultCode <> 0 then
+      Problem := 'PawnIO setup returned code ' + IntToStr(ResultCode) + '.';
+  except
+    Problem := GetExceptionMessage;
+  end;
+
+  if Problem <> '' then
+    SuppressibleMsgBox('Could not install the PawnIO driver, so TrayTemp cannot show the CPU temperature. ' +
+      'You can install it yourself from https://pawnio.eu.' + #13#10#13#10 + Problem, mbError, MB_OK, IDOK);
+end;
+
+function NeedRestart(): Boolean;
+begin
+  Result := RestartNeeded;
+end;
+
+procedure SetStartup();
+var
+  ResultCode: Integer;
+  ExePath: String;
+begin
+  ExePath := ExpandConstant('{app}\{#MyAppExeName}');
+
+  if not WizardIsTaskSelected('startupicon') then
+  begin
+    // Clear any task left by a previous install where the option was ticked
+    RunHidden(ExePath, '--disable-startup');
     Exit;
   end;
 
-  // schtasks' command line cannot set these: by default a task will not start
-  // on battery and is killed after 72 hours. Both are wrong for a tray app.
-  PsArgs := '-NoProfile -ExecutionPolicy Bypass -Command "' +
-            '$s = (Get-ScheduledTask -TaskName ''TrayTemp'').Settings; ' +
-            '$s.DisallowStartIfOnBatteries = $false; ' +
-            '$s.StopIfGoingOnBatteries = $false; ' +
-            '$s.ExecutionTimeLimit = ''PT0S''; ' +
-            '$s.MultipleInstances = ''IgnoreNew''; ' +
-            'Set-ScheduledTask -TaskName ''TrayTemp'' -Settings $s"';
-  Exec('powershell.exe', PsArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if not Exec(ExePath, '--enable-startup', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    ResultCode := -1;
+
+  if ResultCode = EXIT_WRONG_USER then
+    SuppressibleMsgBox('TrayTemp will not start automatically, because the account you are signed in to is not an ' +
+      'administrator. Automatic startup only works for administrator accounts.', mbInformation, MB_OK, IDOK)
+  else if ResultCode <> 0 then
+    SuppressibleMsgBox('Could not set TrayTemp to start with Windows (code ' + IntToStr(ResultCode) + '). ' +
+      'You can try again from the Options window in TrayTemp.', mbError, MB_OK, IDOK);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  ResultCode: Integer;
 begin
   if CurStep = ssPostInstall then
   begin
-    if WizardIsTaskSelected('startupicon') then
-      CreateStartupTask()
-    else
-      // Clear any task left by a previous install where the option was ticked
-      Exec('schtasks.exe', '/Delete /TN "TrayTemp" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if WizardIsTaskSelected('pawnio') then
+      InstallPawnIO();
+    SetStartup();
   end;
 end;
 
-
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    CloseApp();
+    RemoveLegacyDriver();
+    // Not --disable-startup, which would need the .NET runtime to still be installed
+    RunHidden('schtasks.exe', '/Delete /TN "TrayTemp" /F');
+    // Written by earlier versions
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'TrayTemp');
+  end;
+end;
