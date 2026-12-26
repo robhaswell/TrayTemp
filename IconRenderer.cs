@@ -1,3 +1,4 @@
+using System.Drawing.Text;
 using Microsoft.Win32;
 
 namespace TrayTemp;
@@ -7,7 +8,10 @@ public static class IconRenderer
     private const int BaseIconSize = 16;
     private const float BaseDpi = 96f;
     private const string FontFamily = "Tahoma";
-    private const float BaseFontSize = 10f;
+
+    // Em sizes in pixels at 100% scaling. Whole pixels keep Tahoma's strokes on the pixel grid.
+    private const int BaseFontSize = 13;
+    private const int BaseSmallFontSize = 9; // 3-digit numbers (100+)
 
     public static Icon CreateTemperatureIcon(float? temperature)
     {
@@ -36,17 +40,20 @@ public static class IconRenderer
             text = "--";
         }
         
-        // Get font scaled for current DPI
-        using var font = GetScaledFont(text, iconSize, scaleFactor);
+        // Greyscale antialiasing, not ClearType: ClearType (including TextRenderer) needs an
+        // opaque background, and on a transparent bitmap leaves coloured fringes and dark edges.
+        graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         
-        // Use TextRenderer for ClearType rendering
-        var rect = new Rectangle(0, 0, iconSize, iconSize);
-        var flags = TextFormatFlags.HorizontalCenter | 
-                    TextFormatFlags.VerticalCenter | 
-                    TextFormatFlags.NoPadding |
-                    TextFormatFlags.NoPrefix;
+        using var format = new StringFormat(StringFormat.GenericTypographic)
+        {
+            Alignment = StringAlignment.Center,
+            LineAlignment = StringAlignment.Center
+        };
+        format.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.NoClip;
         
-        TextRenderer.DrawText(graphics, text, font, rect, textColor, flags);
+        using var font = GetScaledFont(graphics, text, format, iconSize, scaleFactor);
+        using var brush = new SolidBrush(textColor);
+        graphics.DrawString(text, font, brush, new RectangleF(0, 0, iconSize, iconSize), format);
         
         // Convert bitmap to icon
         var hIcon = bitmap.GetHicon();
@@ -86,44 +93,22 @@ public static class IconRenderer
         }
     }
 
-    private static Font GetScaledFont(string text, int iconSize, float scaleFactor)
+    private static Font GetScaledFont(Graphics graphics, string text, StringFormat format, int iconSize, float scaleFactor)
     {
-        // For 3-digit numbers (100+), reduce base size
-        var fontSize = text.Length >= 3 ? 7f : BaseFontSize;
+        var baseSize = text.Length >= 3 ? BaseSmallFontSize : BaseFontSize;
+        var size = (int)Math.Round(baseSize * scaleFactor);
         
-        // Scale font with icon size
-        var scaledFontSize = fontSize * scaleFactor;
+        // GDI+ substitutes a default font if Tahoma is not installed
+        var font = new Font(FontFamily, size, FontStyle.Regular, GraphicsUnit.Pixel);
         
-        Font? font = null;
-        try
+        // If too wide, reduce font size
+        while (size > 6 && graphics.MeasureString(text, font, PointF.Empty, format).Width > iconSize)
         {
-            // Always use Tahoma with Regular weight
-            font = new Font(FontFamily, scaledFontSize, FontStyle.Regular, GraphicsUnit.Point);
-            
-            // Verify the text fits using TextRenderer measurement
-            var textSize = TextRenderer.MeasureText(text, font, new Size(iconSize, iconSize), 
-                TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
-            
-            // If too wide, reduce font size
-            while (textSize.Width > iconSize - 1 && scaledFontSize > 4 * scaleFactor)
-            {
-                font.Dispose();
-                scaledFontSize -= 0.5f;
-                font = new Font(FontFamily, scaledFontSize, FontStyle.Regular, GraphicsUnit.Point);
-                textSize = TextRenderer.MeasureText(text, font, new Size(iconSize, iconSize),
-                    TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
-            }
-            
-            return font;
+            font.Dispose();
+            font = new Font(FontFamily, --size, FontStyle.Regular, GraphicsUnit.Pixel);
         }
-        catch
-        {
-            // Dispose font if it was created before the exception
-            font?.Dispose();
-            
-            // Fallback to system font if Tahoma not available
-            return new Font(SystemFonts.DefaultFont.FontFamily, scaledFontSize, FontStyle.Regular, GraphicsUnit.Point);
-        }
+        
+        return font;
     }
 
     private static Color GetSystemThemeColor()
