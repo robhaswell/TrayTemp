@@ -1,5 +1,6 @@
 using System.Drawing.Imaging;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using Microsoft.Win32;
 using Media = System.Windows.Media;
 
@@ -132,13 +133,26 @@ public static class IconRenderer
         _renderTarget.Clear();
         _renderTarget.Render(visual);
         
-        // Copy into a GDI+ bitmap, converting from premultiplied alpha
-        var source = new Media.Imaging.FormatConvertedBitmap(_renderTarget, Media.PixelFormats.Bgra32, null, 0);
+        // Copy the pixels directly: wrapping the target in another BitmapSource (such as
+        // FormatConvertedBitmap) adds event handlers to it that are never removed.
+        var stride = iconSize * 4;
+        var pixels = new byte[stride * iconSize];
+        _renderTarget.CopyPixels(pixels, stride, 0);
+        
+        // Undo the premultiplied alpha. The text is a single colour, so only alpha varies.
+        for (var i = 0; i < pixels.Length; i += 4)
+        {
+            pixels[i] = color.B;
+            pixels[i + 1] = color.G;
+            pixels[i + 2] = color.R;
+        }
+        
         var bitmap = new Bitmap(iconSize, iconSize, PixelFormat.Format32bppArgb);
         var data = bitmap.LockBits(new Rectangle(0, 0, iconSize, iconSize), ImageLockMode.WriteOnly, bitmap.PixelFormat);
         try
         {
-            source.CopyPixels(System.Windows.Int32Rect.Empty, data.Scan0, data.Stride * data.Height, data.Stride);
+            // 32bpp rows have no padding, so the strides match
+            Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
         }
         finally
         {
