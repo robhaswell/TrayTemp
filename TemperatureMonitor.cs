@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using LibreHardwareMonitor.Hardware;
+using Microsoft.Win32;
 
 namespace TrayTemp;
 
@@ -8,7 +10,15 @@ public class TemperatureMonitor : IDisposable
     private ISensor? _cpuTempSensor;
     private ISensor? _gpuTempSensor;
     
-    private readonly List<GpuInfo> _availableGpus = new();
+    private IReadOnlyList<GpuInfo> _availableGpus = [];
+    
+    // Hardware can appear after TrayTemp starts (a slow graphics driver at logon, for example), so
+    // keep looking for missing sensors for a while after starting, resuming from sleep or a display change
+    private static readonly TimeSpan DetectionInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan DetectionPeriod = TimeSpan.FromMinutes(5);
+    private long _lastDetection;
+    private long _detectionPeriodStart;
+    private volatile bool _hardwareMayHaveChanged;
     
     private readonly Queue<(DateTime Time, float Temp)> _cpuReadings = new();
     private readonly Queue<(DateTime Time, float Temp)> _gpuReadings = new();
@@ -27,49 +37,98 @@ public class TemperatureMonitor : IDisposable
         
         _computer.Open();
         FindSensors();
+        _detectionPeriodStart = Stopwatch.GetTimestamp();
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+    }
+
+    private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume) _hardwareMayHaveChanged = true;
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e) => _hardwareMayHaveChanged = true;
+
+    /// <summary>
+    /// Looks for hardware again if a sensor is missing. Call regularly; it limits its own rate.
+    /// </summary>
+    public void DetectMissingSensors()
+    {
+        if (_hardwareMayHaveChanged)
+        {
+            _hardwareMayHaveChanged = false;
+            _detectionPeriodStart = Stopwatch.GetTimestamp();
+        }
+        
+        if (_cpuTempSensor != null && _gpuTempSensor != null) return;
+        if (Stopwatch.GetElapsedTime(_detectionPeriodStart) > DetectionPeriod) return;
+        if (Stopwatch.GetElapsedTime(_lastDetection) < DetectionInterval) return;
+        
+        try
+        {
+            _computer.Reset();
+        }
+        finally
+        {
+            // Reset invalidates every sensor, even if it fails part way
+            FindSensors();
+        }
     }
 
     private void FindSensors()
     {
-        _availableGpus.Clear();
+        _lastDetection = Stopwatch.GetTimestamp();
+        _cpuTempSensor = null;
+        var gpus = new List<GpuInfo>();
         
         foreach (var hardware in _computer.Hardware)
         {
-            hardware.Update();
-            
-            if (hardware.HardwareType == HardwareType.Cpu)
+            try
             {
-                FindCpuSensor(hardware);
-            }
-            else if (hardware.HardwareType is HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel)
-            {
-                // Collect all GPUs
-                var gpuSensor = FindGpuTempSensor(hardware);
-                if (gpuSensor != null)
+                hardware.Update();
+                
+                if (hardware.HardwareType == HardwareType.Cpu)
                 {
-                    _availableGpus.Add(new GpuInfo(hardware.Name, gpuSensor));
+                    FindCpuSensor(hardware);
+                }
+                else if (hardware.HardwareType is HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel)
+                {
+                    // Collect all GPUs
+                    var gpuSensor = FindGpuTempSensor(hardware);
+                    if (gpuSensor != null)
+                    {
+                        gpus.Add(new GpuInfo(hardware.Identifier.ToString(), hardware.Name, gpuSensor));
+                    }
                 }
             }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"Could not read {hardware.Name}: {ex}");
+            }
         }
         
-        // Select the GPU based on settings
-        SelectGpu(Settings.Instance.SelectedGpuIndex);
+        _availableGpus = gpus;
+        SelectGpu();
     }
     
-    public void SelectGpu(int index)
+    /// <summary>Selects the GPU chosen in the settings.</summary>
+    public void SelectGpu()
     {
-        if (_availableGpus.Count == 0)
+        _gpuTempSensor = FindSelectedGpu(_availableGpus, Settings.Instance)?.TempSensor;
+    }
+    
+    /// <summary>
+    /// Finds the GPU chosen in the settings. Returns null if it is not present, rather than
+    /// showing a different GPU's temperature as if it were the chosen one.
+    /// </summary>
+    internal static GpuInfo? FindSelectedGpu(IReadOnlyList<GpuInfo> gpus, Settings settings)
+    {
+        if (settings.SelectedGpuId != null)
         {
-            _gpuTempSensor = null;
-            return;
+            return gpus.FirstOrDefault(gpu => gpu.Id == settings.SelectedGpuId);
         }
         
-        // Clamp index to valid range
-        var validIndex = Math.Clamp(index, 0, _availableGpus.Count - 1);
-        _gpuTempSensor = _availableGpus[validIndex].TempSensor;
-        
-        // Clear GPU readings when switching GPUs
-        _gpuReadings.Clear();
+        return gpus.Count == 0 ? null : gpus[Math.Clamp(settings.SelectedGpuIndex, 0, gpus.Count - 1)];
     }
     
     private static ISensor? FindGpuTempSensor(IHardware hardware)
@@ -159,52 +218,31 @@ public class TemperatureMonitor : IDisposable
 
     public float? GetCpuTemperature()
     {
-        if (_cpuTempSensor == null) return null;
+        var temperature = GetTemperature(_cpuTempSensor, _cpuReadings);
         
-        // Update the hardware to get fresh readings
-        _cpuTempSensor.Hardware.Update();
-        
-        var currentTemp = _cpuTempSensor.Value;
-        if (!currentTemp.HasValue) return null;
-        
-        var settings = Settings.Instance;
-        
-        // Record reading for max temperature tracking
-        var now = DateTime.UtcNow;
-        _cpuReadings.Enqueue((now, currentTemp.Value));
-        PruneReadings(_cpuReadings, settings.MaxTempIntervalMinutes);
-        
-        if (settings.UseMaxTemperature && _cpuReadings.Count > 0)
-        {
-            return _cpuReadings.Max(r => r.Temp);
-        }
-        
-        return currentTemp.Value;
+        // Without its driver, LibreHardwareMonitor reports a value calculated from 0 on AMD CPUs
+        return temperature > 0 ? temperature : null;
     }
 
-    public float? GetGpuTemperature()
+    public float? GetGpuTemperature() => GetTemperature(_gpuTempSensor, _gpuReadings);
+
+    private static float? GetTemperature(ISensor? sensor, Queue<(DateTime Time, float Temp)> readings)
     {
-        if (_gpuTempSensor == null) return null;
+        if (sensor == null) return null;
         
         // Update the hardware to get fresh readings
-        _gpuTempSensor.Hardware.Update();
+        sensor.Hardware.Update();
         
-        var currentTemp = _gpuTempSensor.Value;
-        if (!currentTemp.HasValue) return null;
+        var currentTemp = sensor.Value;
+        if (!currentTemp.HasValue || float.IsNaN(currentTemp.Value)) return null;
         
         var settings = Settings.Instance;
         
         // Record reading for max temperature tracking
-        var now = DateTime.UtcNow;
-        _gpuReadings.Enqueue((now, currentTemp.Value));
-        PruneReadings(_gpuReadings, settings.MaxTempIntervalMinutes);
+        readings.Enqueue((DateTime.UtcNow, currentTemp.Value));
+        PruneReadings(readings, settings.MaxTempIntervalMinutes);
         
-        if (settings.UseMaxTemperature && _gpuReadings.Count > 0)
-        {
-            return _gpuReadings.Max(r => r.Temp);
-        }
-        
-        return currentTemp.Value;
+        return settings.UseMaxTemperature ? readings.Max(r => r.Temp) : currentTemp.Value;
     }
 
     private static void PruneReadings(Queue<(DateTime Time, float Temp)> readings, int intervalMinutes)
@@ -227,6 +265,9 @@ public class TemperatureMonitor : IDisposable
         if (_disposed) return;
         _disposed = true;
         
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        
         _computer.Close();
         GC.SuppressFinalize(this);
     }
@@ -234,11 +275,14 @@ public class TemperatureMonitor : IDisposable
 
 public class GpuInfo
 {
+    /// <summary>Hardware identifier, which does not depend on which other GPUs are present.</summary>
+    public string Id { get; }
     public string Name { get; }
     public ISensor TempSensor { get; }
     
-    public GpuInfo(string name, ISensor tempSensor)
+    public GpuInfo(string id, string name, ISensor tempSensor)
     {
+        Id = id;
         Name = name;
         TempSensor = tempSensor;
     }
