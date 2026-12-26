@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using LibreHardwareMonitor.PawnIo;
+
 namespace TrayTemp;
 
 public class TrayTempContext : ApplicationContext
@@ -11,6 +14,7 @@ public class TrayTempContext : ApplicationContext
     private OptionsForm? _optionsForm;
     private Icon? _currentCpuIcon;
     private Icon? _currentGpuIcon;
+    private bool _exited;
 
     public TrayTempContext()
     {
@@ -74,38 +78,51 @@ public class TrayTempContext : ApplicationContext
     {
         try
         {
-            // Get temperatures
-            var cpuTemp = _tempMonitor.GetCpuTemperature();
-            var gpuTemp = _tempMonitor.GetGpuTemperature();
-            
-            // Dispose old icons
-            var oldCpuIcon = _currentCpuIcon;
-            var oldGpuIcon = _currentGpuIcon;
-            
-            // Create new icons
-            _currentCpuIcon = IconRenderer.CreateTemperatureIcon(cpuTemp);
-            _currentGpuIcon = IconRenderer.CreateTemperatureIcon(gpuTemp);
-            
-            // Update notify icons
-            _cpuIcon.Icon = _currentCpuIcon;
-            _gpuIcon.Icon = _currentGpuIcon;
-            
-            // Update tooltips with current values
-            _cpuIcon.Text = cpuTemp.HasValue 
-                ? $"CPU Temperature: {cpuTemp.Value:F0}°C" 
-                : "CPU Temperature: N/A";
-            _gpuIcon.Text = gpuTemp.HasValue 
-                ? $"GPU Temperature: {gpuTemp.Value:F0}°C" 
-                : "GPU Temperature: N/A";
-            
-            // Dispose old icons after setting new ones
-            oldCpuIcon?.Dispose();
-            oldGpuIcon?.Dispose();
+            _tempMonitor.DetectMissingSensors();
         }
-        catch
+        catch (Exception ex)
         {
-            // Silently handle errors during update
+            Trace.WriteLine($"Could not detect sensors: {ex}");
         }
+        
+        // Handled separately, so that a problem with one does not affect the other
+        UpdateIcon(_cpuIcon, ref _currentCpuIcon, "CPU", _tempMonitor.GetCpuTemperature,
+            PawnIo.IsInstalled ? "" : " (PawnIO driver not installed)");
+        UpdateIcon(_gpuIcon, ref _currentGpuIcon, "GPU", _tempMonitor.GetGpuTemperature);
+    }
+
+    private static void UpdateIcon(NotifyIcon notifyIcon, ref Icon? currentIcon, string name, Func<float?> readTemperature, string unavailableHint = "")
+    {
+        // A failed reading shows as "--", never as the previous temperature
+        float? temperature = null;
+        try
+        {
+            temperature = readTemperature();
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"Could not read {name} temperature: {ex}");
+        }
+        
+        Icon? newIcon = null;
+        try
+        {
+            newIcon = IconRenderer.CreateTemperatureIcon(temperature);
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"Could not draw {name} icon: {ex}");
+        }
+        
+        // NotifyIcon is invisible without an icon, which would leave no way to quit
+        notifyIcon.Icon = newIcon ?? SystemIcons.Warning;
+        notifyIcon.Text = temperature.HasValue
+            ? $"{name} Temperature: {temperature.Value:F0}°C"
+            : $"{name} Temperature: N/A{unavailableHint}";
+        
+        // Dispose old icon after setting the new one
+        currentIcon?.Dispose();
+        currentIcon = newIcon;
     }
 
     private void OptionsItem_Click(object? sender, EventArgs e)
@@ -131,7 +148,7 @@ public class TrayTempContext : ApplicationContext
     private void OptionsForm_SettingsChanged(object? sender, EventArgs e)
     {
         // Update GPU selection
-        _tempMonitor.SelectGpu(Settings.Instance.SelectedGpuIndex);
+        _tempMonitor.SelectGpu();
         
         // Clear temperature readings when settings change (in case interval changed)
         _tempMonitor.ClearReadings();
@@ -145,8 +162,11 @@ public class TrayTempContext : ApplicationContext
         ExitApplication();
     }
 
-    private void ExitApplication()
+    public void ExitApplication()
     {
+        if (_exited) return;
+        _exited = true;
+        
         _updateTimer.Stop();
         _updateTimer.Dispose();
         

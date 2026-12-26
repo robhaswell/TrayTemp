@@ -1,5 +1,5 @@
+using System.Diagnostics;
 using System.Text.Json;
-using Microsoft.Win32;
 
 namespace TrayTemp;
 
@@ -10,16 +10,24 @@ public class Settings
         "TrayTemp");
     
     private static readonly string SettingsFile = Path.Combine(AppDataFolder, "settings.json");
-    private const string StartupRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string StartupValueName = "TrayTemp";
 
-    public bool StartWithWindows { get; set; } = true;
     public bool UseMaxTemperature { get; set; } = false;
     public int MaxTempIntervalMinutes { get; set; } = 1;
+    
+    /// <summary>Hardware identifier of the chosen GPU, or null if none has been chosen.</summary>
+    public string? SelectedGpuId { get; set; }
+    
+    /// <summary>Name of the chosen GPU, to show in Options while it is not connected.</summary>
+    public string? SelectedGpuName { get; set; }
+    
+    /// <summary>
+    /// List position of the chosen GPU, as saved by earlier versions.
+    /// Only used while <see cref="SelectedGpuId"/> is null.
+    /// </summary>
     public int SelectedGpuIndex { get; set; } = 0;
 
     private static Settings? _instance;
-    public static Settings Instance => _instance ??= Load();
+    public static Settings Instance => _instance ??= Load(SettingsFile);
 
     // Valid interval values in minutes
     private static readonly int[] ValidIntervals = { 1, 2, 5, 10 };
@@ -45,72 +53,68 @@ public class Settings
         }
     }
 
-    public static Settings Load()
+    /// <summary>
+    /// Loads settings, falling back to defaults. Never writes to the settings file, so a file that
+    /// is only temporarily unreadable is not lost.
+    /// </summary>
+    internal static Settings Load(string path)
     {
-        try
+        const int attempts = 5;
+        for (var attempt = 1; ; attempt++)
         {
-            if (File.Exists(SettingsFile))
+            try
             {
-                var json = File.ReadAllText(SettingsFile);
-                var settings = JsonSerializer.Deserialize<Settings>(json);
-                if (settings != null)
-                {
-                    settings.Validate();
-                    _instance = settings;
-                    return settings;
-                }
+                var settings = JsonSerializer.Deserialize<Settings>(File.ReadAllText(path)) ?? new Settings();
+                settings.Validate();
+                return settings;
             }
-        }
-        catch
-        {
-            // If loading fails, return default settings
-        }
-
-        var defaultSettings = new Settings();
-        _instance = defaultSettings;
-        defaultSettings.Save();
-        defaultSettings.ApplyStartupSetting();
-        return defaultSettings;
-    }
-
-    public void Save()
-    {
-        try
-        {
-            Directory.CreateDirectory(AppDataFolder);
-            var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(SettingsFile, json);
-            ApplyStartupSetting();
-        }
-        catch
-        {
-            // Silently fail if we can't save settings
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return new Settings();
+            }
+            catch (JsonException ex)
+            {
+                Trace.WriteLine($"Settings file is corrupt: {ex}");
+                BackUpCorruptFile(path);
+                return new Settings();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Backup or antivirus software may hold the file briefly
+                if (attempt == attempts)
+                {
+                    Trace.WriteLine($"Could not read settings: {ex}");
+                    return new Settings();
+                }
+                Thread.Sleep(100);
+            }
         }
     }
 
-    public void ApplyStartupSetting()
+    private static void BackUpCorruptFile(string path)
     {
         try
         {
-            using var key = Registry.CurrentUser.OpenSubKey(StartupRegistryKey, writable: true);
-            if (key == null) return;
-
-            if (StartWithWindows)
-            {
-                var exePath = Environment.ProcessPath;
-                if (!string.IsNullOrEmpty(exePath))
-                {
-                    key.SetValue(StartupValueName, $"\"{exePath}\"");
-                }
-            }
-            else
-            {
-                key.DeleteValue(StartupValueName, throwOnMissingValue: false);
-            }
+            File.Copy(path, path + ".bad", overwrite: true);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Silently fail if we can't modify registry
+            Trace.WriteLine($"Could not back up settings: {ex}");
         }
+    }
+
+    /// <exception cref="IOException">The file could not be written.</exception>
+    /// <exception cref="UnauthorizedAccessException">The file could not be written.</exception>
+    public void Save() => Save(SettingsFile);
+
+    internal void Save(string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
+        
+        // Replace the file in one step, so an interrupted write cannot truncate it
+        var tempPath = path + ".tmp";
+        File.WriteAllText(tempPath, json);
+        File.Move(tempPath, path, overwrite: true);
     }
 }
