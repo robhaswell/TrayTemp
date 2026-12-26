@@ -1,5 +1,7 @@
-using System.Drawing.Text;
+using System.Drawing.Imaging;
+using System.Globalization;
 using Microsoft.Win32;
+using Media = System.Windows.Media;
 
 namespace TrayTemp;
 
@@ -7,23 +9,23 @@ public static class IconRenderer
 {
     private const int BaseIconSize = 16;
     private const float BaseDpi = 96f;
-    private const string FontFamily = "Tahoma";
 
-    // Em sizes in pixels at 100% scaling. Whole pixels keep Tahoma's strokes on the pixel grid.
-    private const int BaseFontSize = 13;
-    private const int BaseSmallFontSize = 9; // 3-digit numbers (100+)
+    // The taskbar clock's font on Windows 11, with the Windows 10 equivalent as fallback
+    private static readonly Media.Typeface Typeface = new("Segoe UI Variable Small, Segoe UI");
+
+    // Em sizes in pixels at 100% scaling. Above 15 (11 for 3 digits) the text is clipped.
+    private const double BaseFontSize = 13;
+    private const double BaseSmallFontSize = 10; // 3-digit numbers (100+)
+
+    // Reused because each instance holds GDI handles until it is garbage collected, and
+    // icons are redrawn every second. Only used from the UI thread.
+    private static Media.Imaging.RenderTargetBitmap? _renderTarget;
 
     public static Icon CreateTemperatureIcon(float? temperature)
     {
         // Get DPI-aware icon size
         var iconSize = GetDpiAwareIconSize();
         var scaleFactor = iconSize / (float)BaseIconSize;
-        
-        using var bitmap = new Bitmap(iconSize, iconSize);
-        using var graphics = Graphics.FromImage(bitmap);
-        
-        // Clear background (transparent)
-        graphics.Clear(Color.Transparent);
         
         // Get text color based on system theme
         var textColor = GetSystemThemeColor();
@@ -40,33 +42,37 @@ public static class IconRenderer
             text = "--";
         }
         
-        // Greyscale antialiasing, not ClearType: ClearType (including TextRenderer) needs an
-        // opaque background, and on a transparent bitmap leaves coloured fringes and dark edges.
-        graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        using var bitmap = RenderText(text, iconSize, scaleFactor, textColor);
         
-        using var format = new StringFormat(StringFormat.GenericTypographic)
-        {
-            Alignment = StringAlignment.Center,
-            LineAlignment = StringAlignment.Center
-        };
-        format.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.NoClip;
+        return ToIcon(bitmap);
+    }
+
+    /// <summary>
+    /// Converts a bitmap to an icon by wrapping it as a single-image .ico file. Bitmap.GetHicon
+    /// is not used because it premultiplies the colours, which darkens antialiased edges.
+    /// </summary>
+    private static Icon ToIcon(Bitmap bitmap)
+    {
+        using var png = new MemoryStream();
+        bitmap.Save(png, ImageFormat.Png);
         
-        using var font = GetScaledFont(graphics, text, format, iconSize, scaleFactor);
-        using var brush = new SolidBrush(textColor);
-        graphics.DrawString(text, font, brush, new RectangleF(0, 0, iconSize, iconSize), format);
+        const int headerSize = 22;
+        using var ico = new MemoryStream();
+        using var writer = new BinaryWriter(ico);
+        writer.Write((short)0);             // Reserved
+        writer.Write((short)1);             // Type: icon
+        writer.Write((short)1);             // Image count
+        writer.Write((byte)bitmap.Width);
+        writer.Write((byte)bitmap.Height);
+        writer.Write((short)0);             // Palette size, reserved
+        writer.Write((short)1);             // Colour planes
+        writer.Write((short)32);            // Bits per pixel
+        writer.Write((int)png.Length);
+        writer.Write(headerSize);           // Offset of image data
+        png.WriteTo(ico);
         
-        // Convert bitmap to icon
-        var hIcon = bitmap.GetHicon();
-        var icon = Icon.FromHandle(hIcon);
-        
-        // Clone the icon to detach from the handle
-        var clonedIcon = (Icon)icon.Clone();
-        
-        // Dispose the original icon wrapper and destroy the native handle
-        icon.Dispose();
-        DestroyIcon(hIcon);
-        
-        return clonedIcon;
+        ico.Position = 0;
+        return new Icon(ico, bitmap.Size);
     }
 
     private static int GetDpiAwareIconSize()
@@ -93,22 +99,52 @@ public static class IconRenderer
         }
     }
 
-    private static Font GetScaledFont(Graphics graphics, string text, StringFormat format, int iconSize, float scaleFactor)
+    /// <summary>
+    /// Draws text centred on a transparent bitmap using DirectWrite (through WPF), so it matches
+    /// the taskbar clock. Greyscale, because ClearType needs an opaque background.
+    /// </summary>
+    private static Bitmap RenderText(string text, int iconSize, double scaleFactor, Color color)
     {
-        var baseSize = text.Length >= 3 ? BaseSmallFontSize : BaseFontSize;
-        var size = (int)Math.Round(baseSize * scaleFactor);
+        var fontSize = (text.Length >= 3 ? BaseSmallFontSize : BaseFontSize) * scaleFactor;
+        var brush = new Media.SolidColorBrush(Media.Color.FromRgb(color.R, color.G, color.B));
+        brush.Freeze();
         
-        // GDI+ substitutes a default font if Tahoma is not installed
-        var font = new Font(FontFamily, size, FontStyle.Regular, GraphicsUnit.Pixel);
+        var formatted = new Media.FormattedText(text, CultureInfo.InvariantCulture,
+            System.Windows.FlowDirection.LeftToRight, Typeface, fontSize, brush, null,
+            Media.TextFormattingMode.Ideal, 1.0);
         
-        // If too wide, reduce font size
-        while (size > 6 && graphics.MeasureString(text, font, PointF.Empty, format).Width > iconSize)
+        // Centre on the digits' height, with the baseline on a whole pixel to keep it sharp
+        var digitHeight = Math.Round(fontSize * 0.7);
+        var baseline = Math.Round((iconSize + digitHeight) / 2);
+        var origin = new System.Windows.Point((iconSize - formatted.Width) / 2, baseline - formatted.Baseline);
+        
+        var visual = new Media.DrawingVisual();
+        Media.TextOptions.SetTextRenderingMode(visual, Media.TextRenderingMode.Grayscale);
+        using (var context = visual.RenderOpen())
         {
-            font.Dispose();
-            font = new Font(FontFamily, --size, FontStyle.Regular, GraphicsUnit.Pixel);
+            context.DrawText(formatted, origin);
         }
         
-        return font;
+        if (_renderTarget?.PixelWidth != iconSize)
+        {
+            _renderTarget = new Media.Imaging.RenderTargetBitmap(iconSize, iconSize, 96, 96, Media.PixelFormats.Pbgra32);
+        }
+        _renderTarget.Clear();
+        _renderTarget.Render(visual);
+        
+        // Copy into a GDI+ bitmap, converting from premultiplied alpha
+        var source = new Media.Imaging.FormatConvertedBitmap(_renderTarget, Media.PixelFormats.Bgra32, null, 0);
+        var bitmap = new Bitmap(iconSize, iconSize, PixelFormat.Format32bppArgb);
+        var data = bitmap.LockBits(new Rectangle(0, 0, iconSize, iconSize), ImageLockMode.WriteOnly, bitmap.PixelFormat);
+        try
+        {
+            source.CopyPixels(System.Windows.Int32Rect.Empty, data.Scan0, data.Stride * data.Height, data.Stride);
+        }
+        finally
+        {
+            bitmap.UnlockBits(data);
+        }
+        return bitmap;
     }
 
     private static Color GetSystemThemeColor()
@@ -139,7 +175,4 @@ public static class IconRenderer
         // Fallback to system color
         return SystemColors.WindowText;
     }
-
-    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto)]
-    private static extern bool DestroyIcon(IntPtr handle);
 }
